@@ -6,20 +6,19 @@ afterEach(() => {
 });
 
 describe("buildAgyArgs", () => {
-  it("builds the fixed prefix with the prompt as the single final argument", () => {
+  it("attaches the prompt to --print as a single argument", () => {
     const args = buildAgyArgs({}, { prompt: "run the tests" });
-    expect(args).toEqual(["--print", "--output-format", "stream-json", "run the tests"]);
+    expect(args).toEqual(["--output-format", "stream-json", "--print=run the tests"]);
   });
 
-  it("inserts --conversation right after the fixed prefix", () => {
+  it("inserts --conversation after the fixed prefix", () => {
     const args = buildAgyArgs({}, { prompt: "continue", conversationId: "conv-9" });
     expect(args).toEqual([
-      "--print",
       "--output-format",
       "stream-json",
       "--conversation",
       "conv-9",
-      "continue",
+      "--print=continue",
     ]);
   });
 
@@ -34,12 +33,12 @@ describe("buildAgyArgs", () => {
       { prompt: "do it" },
     );
     expect(args).toEqual([
-      "--print", "--output-format", "stream-json",
+      "--output-format", "stream-json",
       "--model", "mod-1",
       "--effort", "high",
       "--agent", "ag-1",
       "--project", "proj-1",
-      "do it",
+      "--print=do it",
     ]);
   });
 
@@ -66,12 +65,12 @@ describe("buildAgyArgs", () => {
     expect(args).toContain("--dangerously-skip-permissions");
   });
 
-  it("keeps the prompt last even with extraArgs", () => {
+  it("keeps the attached prompt last even with extraArgs", () => {
     const args = buildAgyArgs(
       { extraArgs: ["--foo", "bar"] },
       { prompt: "the prompt" },
     );
-    expect(args[args.length - 1]).toBe("the prompt");
+    expect(args[args.length - 1]).toBe("--print=the prompt");
     expect(args).toContain("--foo");
   });
 
@@ -83,7 +82,7 @@ describe("buildAgyArgs", () => {
 
   it("passes a prompt with newlines as a single argument", () => {
     const args = buildAgyArgs({}, { prompt: "line one\nline two" });
-    expect(args[args.length - 1]).toBe("line one\nline two");
+    expect(args[args.length - 1]).toBe("--print=line one\nline two");
   });
 });
 

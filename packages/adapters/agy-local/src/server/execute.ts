@@ -94,11 +94,11 @@ function mapUsage(usage: AgyFinalResult["usage"]): UsageSummary | null {
  * Execute one Paperclip heartbeat through the Google Antigravity CLI.
  *
  * Invocation shape (verified against `agy` 1.1.19):
- *   agy --print --output-format stream-json [--conversation <id>] \
+ *   agy --output-format stream-json [--conversation <id>] \
  *       [--model <m>] [--effort <e>] [--agent <a>] [--project <p>] \
- *       [--json-schema <schema>] [--dangerously-skip-permissions] [extra...] "<prompt>"
+ *       [--json-schema <schema>] [--dangerously-skip-permissions] [extra...] --print="<prompt>"
  *
- * The prompt is passed as ONE positional argument — --input-format stream-json
+ * The prompt is attached to --print as ONE argument — --input-format stream-json
  * (daemon mode) is never used because Paperclip's runChildProcess closes stdin.
  * Each heartbeat spawns exactly one agy process in the Paperclip workspace cwd;
  * conversation continuity is achieved by resuming the persisted Antigravity
@@ -255,7 +255,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const args = buildAgyArgs(config, { prompt, conversationId });
 
   const commandNotes = [
-    "Prompt is passed to agy as ONE positional argument after the option flags.",
+    "Prompt is attached to agy's --print flag as ONE argument.",
     conversationId
       ? `Resuming Antigravity conversation "${conversationId}" via --conversation.`
       : "No resumable conversation; this run starts a fresh Antigravity conversation.",

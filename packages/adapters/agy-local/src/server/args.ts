@@ -1,7 +1,7 @@
 import { asBoolean, asString, asStringArray } from "@paperclipai/adapter-utils/server-utils";
 
 export interface AgyArgsParams {
-  /** The prompt to run, passed as a SINGLE final argument. */
+  /** The prompt to run, attached to --print as a single argument. */
   prompt: string;
   /** Resume a previous conversation by id. */
   conversationId?: string | null;
@@ -12,20 +12,20 @@ export interface AgyArgsParams {
  * non-interactive run.
  *
  * Verified shape of `agy` 1.1.19:
- *   agy --print --output-format stream-json [--conversation <id>]
+ *   agy --output-format stream-json [--conversation <id>]
  *       [--model <m>] [--effort <e>] [--agent <a>] [--project <p>]
  *       [--json-schema <schema>] [--dangerously-skip-permissions]
- *       [extraArgs...] "<prompt>"
+ *       [extraArgs...] --print="<prompt>"
  *
- * The prompt is always the LAST argument — never mid-args. --input-format
- * stream-json / daemon mode are never used: Paperclip's runChildProcess closes
- * stdin, so the prompt must travel as one positional argument.
+ * AGY requires the prompt to be attached to --print. --input-format stream-json
+ * / daemon mode are never used: Paperclip's runChildProcess closes stdin, so
+ * the prompt must travel as one argument.
  */
 export function buildAgyArgs(
   config: Record<string, unknown>,
   params: AgyArgsParams,
 ): string[] {
-  const args = ["--print", "--output-format", "stream-json"];
+  const args = ["--output-format", "stream-json"];
 
   const conversationId = asString(params.conversationId ?? "", "").trim();
   if (conversationId) {
@@ -55,7 +55,7 @@ export function buildAgyArgs(
   if (extraArgs.length > 0) args.push(...extraArgs);
 
   const prompt = asString(params.prompt, "");
-  args.push(prompt);
+  args.push(`--print=${prompt}`);
 
   return args;
 }

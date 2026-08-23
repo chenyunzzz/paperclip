@@ -13,7 +13,7 @@ Use when:
 - You want Paperclip to run the Google Antigravity CLI (\`agy\`) locally on the
   host machine as the agent runtime
 - You want each Paperclip heartbeat to answer one prompt through
-  \`agy --print --output-format stream-json\`, resuming the persisted
+  \`agy --output-format stream-json --print=\"<prompt>\"\`, resuming the persisted
   Antigravity conversation across heartbeats
 - You want the Antigravity CLI environment verified before agents run
 
@@ -37,7 +37,7 @@ Core fields:
 - jsonSchema (string, optional): --json-schema value (JSON schema string passed
   as a single argument).
 - extraArgs (string array, optional): extra CLI arguments appended before the
-  prompt. config.args is accepted as an alias.
+  --print prompt. config.args is accepted as an alias.
 - dangerouslySkipPermissions (boolean, optional): when true (or the
   PAPERCLIP_AGY_DANGEROUS environment variable is "true"), passes
   --dangerously-skip-permissions to auto-approve tool permission requests.
@@ -56,8 +56,8 @@ Billing fields:
   api|subscription|metered_api|credits|fixed|unknown. Defaults to "unknown".
 
 Notes:
-- Each Paperclip heartbeat spawns ONE \`agy\` process with the prompt passed as
-  a single positional argument (never via --input-format stream-json). The
+- Each Paperclip heartbeat spawns ONE \`agy\` process with the prompt attached
+  to --print as a single argument (never via --input-format stream-json). The
   process cwd MUST be the Paperclip workspace cwd.
 - Sessions resume via \`--conversation <id>\`; there is no persistent daemon.
 - Do not send API keys in the task prompt. Provide them through the env map or
