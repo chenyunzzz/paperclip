@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext, AdapterExecutionResult, UsageSummary } from "@paperclipai/adapter-utils";
 import {
   asNumber,
   asString,
@@ -24,21 +24,46 @@ import { resolveDshHome } from "./dsh-home.js";
 import { resolveCommandSpecifier } from "./args.js";
 import { parseDshOutput } from "./parse.js";
 import { captureDshSessionId } from "./paths.js";
+import {
+  buildDriverArgs,
+  parseDriverEnvelope,
+  probeDriverCapability,
+  resolveDriverMode,
+  resolveDriverProfile,
+  LEGACY_RESUME_SUPPORTED,
+} from "./driver.js";
 
 /**
- * Execute one Paperclip heartbeat through the DSH headless profile.
+ * Execute one Paperclip heartbeat through DSH.
  *
- * Invocation shape (verified against `dsh` 0.1.1-rc.2):
- *   dsh --profile headless "<task>"
- * The launcher parses only `--profile` (plus `--patch`/config dumps) and hands
- * every remaining argument to the booted profile's app verbatim; the headless
- * app joins the positional task words with spaces, so the task travels as ONE
- * argument. The current DSH headless bundle starts a fresh session every run;
- * the adapter captures the session id DSH persisted for the run's cwd so it
- * can be displayed and (once DSH supports it) resumed later.
+ * Two modes:
+ *
+ * 1. DRIVER mode (preferred, auto-detected) — the installed dsh carries the
+ *    Paperclip driver profile (`dsh --profile paperclip`), which speaks a
+ *    deterministic JSONL contract:
+ *
+ *      dsh --profile paperclip --jsonl [--session-id <id>] [--model <m>] \
+ *          [--mode plan|default] "<task>"
+ *
+ *    Sessions persist under $DSH_HOME/sessions and RESUME by explicit id, so
+ *    sessionParams carries resumeSupported:true and the saved sessionId is
+ *    genuinely reused by the next heartbeat. Usage is reported in the
+ *    envelope when the model adapter accounted tokens; absent usage is never
+ *    fabricated.
+ *
+ * 2. LEGACY mode (explicit fallback) — the legacy one-shot headless profile
+ *    (`dsh --profile headless "<task>"`). It starts a fresh session every run;
+ *    the adapter captures the persisted session id for display only and marks
+ *    sessionParams resumeSupported:false. This is the historical behavior and
+ *    is preserved exactly.
+ *
+ * Mode selection: config.driver is "auto" (default; probe once, prefer the
+ * driver), "driver" (require the driver), or "legacy" (always legacy, never
+ * probe). The probe only queries `dsh --profile paperclip --help` — never a
+ * model.
  */
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
-  const { runId, agent, runtime, config, context, onLog, onMeta, authToken } = ctx;
+  const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
 
   const promptTemplate = asString(config.promptTemplate, DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE);
   const command = asString(config.command, "dsh");
@@ -102,7 +127,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const runtimeSessionParams = parseObject(runtime.sessionParams);
   const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
-  const sessionId = runtimeSessionId || null;
+  const rawResumeSupported = runtimeSessionParams.resumeSupported;
+  const savedResumeSupported =
+    typeof rawResumeSupported === "boolean"
+      ? rawResumeSupported
+      : asString(rawResumeSupported, "").trim().toLowerCase() !== "false";
+  const resumableSessionId = savedResumeSupported ? runtimeSessionId : "";
 
   const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
   const instructionsDir = instructionsFilePath ? `${path.dirname(instructionsFilePath)}/` : "";
@@ -134,11 +164,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   };
   const bootstrapPromptTemplate = asString(config.bootstrapPromptTemplate, "");
   const renderedBootstrapPrompt =
-    !sessionId && bootstrapPromptTemplate.trim().length > 0
+    !resumableSessionId && bootstrapPromptTemplate.trim().length > 0
       ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
       : "";
-  const wakePrompt = renderPaperclipWakePrompt(context.paperclipWake, { resumedSession: Boolean(sessionId) });
-  const shouldUseResumeDeltaPrompt = Boolean(sessionId) && wakePrompt.length > 0;
+  const wakePrompt = renderPaperclipWakePrompt(context.paperclipWake, { resumedSession: Boolean(resumableSessionId) });
+  const shouldUseResumeDeltaPrompt = Boolean(resumableSessionId) && wakePrompt.length > 0;
   const renderedPrompt =
     shouldUseResumeDeltaPrompt || isPaperclipRecoveryWakePayload(context.paperclipWake)
       ? ""
@@ -165,15 +195,372 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     if (fromExtraArgs.length > 0) return fromExtraArgs;
     return asStringArray(config.args);
   })();
+
+  // -------------------------------------------------------------------------
+  // Driver / legacy mode resolution
+  // -------------------------------------------------------------------------
+  const driverMode = resolveDriverMode(config);
+  const driverProfile = resolveDriverProfile(config);
+  const driverProbeTimeoutSec = Math.max(1, asNumber(config.driverProbeTimeoutSec, 15));
+  const runtimeEnv = buildDshRuntimeEnv(env);
+
+  let useDriver = false;
+  let driverProbeError: string | null = null;
+  if (driverMode === "driver") {
+    // Required driver: probe to confirm and fail loud on a missing contract.
+    const probe = await probeDriverCapability({
+      command,
+      profile: driverProfile,
+      cwd,
+      env: runtimeEnv,
+      timeoutSec: driverProbeTimeoutSec,
+    });
+    useDriver = probe.supported;
+    if (!useDriver) {
+      driverProbeError = probe.timedOut
+        ? `DSH driver probe timed out (${command} --profile ${driverProfile} --help)`
+        : probe.error
+          ? `DSH driver unavailable: ${probe.error}`
+          : `DSH driver profile "${driverProfile}" does not implement the Paperclip contract (--session-id / --jsonl missing). Set config.driver to "legacy" to use the headless fallback.`;
+    }
+  } else if (driverMode === "legacy") {
+    useDriver = false;
+  } else {
+    // auto: prefer the driver when the profile supports it.
+    const probe = await probeDriverCapability({
+      command,
+      profile: driverProfile,
+      cwd,
+      env: runtimeEnv,
+      timeoutSec: driverProbeTimeoutSec,
+    });
+    useDriver = probe.supported;
+    if (!probe.supported) {
+      driverProbeError = probe.timedOut ? "driver probe timed out" : probe.error ?? "driver profile unsupported";
+    }
+  }
+
+  if (driverMode === "driver" && !useDriver) {
+    return {
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      errorMessage: driverProbeError ?? "DSH driver mode required but unavailable",
+      errorCode: "dsh_driver_unavailable",
+      provider: "deepseek",
+      biller: "deepseek",
+      billingType: "unknown",
+      costUsd: null,
+      clearSession: false,
+    };
+  }
+
+  if (useDriver) {
+    return runDriverHeartbeat({
+      runId,
+      agent,
+      config,
+      command,
+      driverProfile,
+      cwd,
+      dshHome,
+      env,
+      prompt,
+      promptMetrics,
+      runtimeSessionId: savedResumeSupported ? runtimeSessionId || null : null,
+      savedResumeSupported,
+      timeoutSec,
+      graceSec,
+      extraArgs,
+      onLog,
+      onMeta,
+      onSpawn,
+      context,
+      runtimeEnv,
+      driverFallbackError: driverMode === "auto" ? (driverProbeError ?? null) : null,
+    });
+  }
+
+  return runLegacyHeartbeat({
+    runId,
+    agent,
+    config,
+    command,
+    profile,
+    cwd,
+    dshHome,
+    env,
+    prompt,
+    promptMetrics,
+    runtimeSessionId: runtimeSessionId || null,
+    timeoutSec,
+    graceSec,
+    extraArgs,
+    onLog,
+    onMeta,
+    onSpawn,
+    context,
+    runtimeEnv,
+    autoDriverUnavailable: driverMode === "auto" ? driverProbeError : null,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Driver heartbeat
+// ---------------------------------------------------------------------------
+
+interface DriverHeartbeatInput {
+  runId: string;
+  agent: AdapterExecutionContext["agent"];
+  config: Record<string, unknown>;
+  command: string;
+  driverProfile: string;
+  cwd: string;
+  dshHome: string;
+  env: Record<string, string>;
+  prompt: string;
+  promptMetrics: Record<string, number>;
+  runtimeSessionId: string | null;
+  savedResumeSupported: boolean;
+  timeoutSec: number;
+  graceSec: number;
+  extraArgs: string[];
+  onLog: AdapterExecutionContext["onLog"];
+  onMeta: AdapterExecutionContext["onMeta"];
+  onSpawn: AdapterExecutionContext["onSpawn"];
+  context: AdapterExecutionContext["context"];
+  runtimeEnv: Record<string, string>;
+  driverFallbackError: string | null;
+}
+
+/** Run one heartbeat through the Paperclip driver and map its envelope. */
+async function runDriverHeartbeat(input: DriverHeartbeatInput): Promise<AdapterExecutionResult> {
+  const {
+    runId,
+    agent,
+    config,
+    command,
+    driverProfile,
+    cwd,
+    dshHome,
+    env,
+    prompt,
+    promptMetrics,
+    runtimeSessionId,
+    timeoutSec,
+    graceSec,
+    extraArgs,
+    onLog,
+    onMeta,
+    onSpawn,
+    context,
+    runtimeEnv,
+    driverFallbackError,
+  } = input;
+
+  const model = asString(config.model, "").trim() || null;
+  const planMode = asString(config.planMode, "").trim().toLowerCase();
+  const args = buildDriverArgs({
+    profile: driverProfile,
+    task: prompt,
+    sessionId: runtimeSessionId,
+    model: model ?? undefined,
+    mode: planMode === "plan" ? "plan" : undefined,
+    extraArgs,
+  });
+
+  const commandNotes = [
+    `Driver profile "${driverProfile}" emits a JSONL result envelope; session resume is real when a saved id is passed via --session-id.`,
+    `DSH_HOME resolved to ${dshHome}.`,
+    runtimeSessionId
+      ? `Resuming DSH session "${runtimeSessionId}" via --session-id (saved run marked resumeSupported=${runtimeSessionId ? "true" : "false"}, cwd ${cwd}).`
+      : "No saved session; the driver starts a fresh session and reports its id in the result envelope.",
+    ...(driverFallbackError ? [`Note: driver was probed but fell back to legacy this run: ${driverFallbackError}`] : []),
+  ];
+
+  if (onMeta) {
+    await onMeta({
+      adapterType: "dsh_local",
+      command,
+      cwd,
+      commandNotes,
+      commandArgs: args.map((arg) => (arg === prompt ? `<prompt ${prompt.length} chars>` : arg)),
+      env: buildInvocationEnvForLogs(env, {
+        runtimeEnv,
+        includeRuntimeKeys: ["HOME", "DSH_HOME"],
+        resolvedCommand: command,
+      }),
+      prompt,
+      promptMetrics,
+      context,
+    });
+  }
+
+  const proc = await runChildProcess(runId, command, args, {
+    cwd,
+    env: runtimeEnv,
+    timeoutSec,
+    graceSec,
+    onLog,
+    onSpawn,
+  });
+
+  const envelope = parseDriverEnvelope(proc.stdout);
+
+  if (proc.timedOut) {
+    return {
+      exitCode: proc.exitCode,
+      signal: proc.signal,
+      timedOut: true,
+      errorMessage: `Timed out after ${timeoutSec}s`,
+      clearSession: false,
+    };
+  }
+
+  // Failure iff: the driver's own status is not completed, or an error was
+  // reported, or the process exited non-zero (a process exit 0 with a failed
+  // envelope status must still fail the run).
+  const failed =
+    envelope.status !== "completed" ||
+    envelope.error !== null ||
+    (proc.exitCode ?? 0) !== 0;
+
+  const resolvedSessionId = envelope.sessionId ?? runtimeSessionId ?? null;
+  const sessionParams = resolvedSessionId
+    ? {
+        sessionId: resolvedSessionId,
+        cwd,
+        dshHome,
+        driver: driverProfile,
+        resumeSupported: true,
+      }
+    : null;
+
+  const usage = mapDriverUsage(envelope.usage);
+
+  return {
+    exitCode: proc.exitCode,
+    signal: proc.signal,
+    timedOut: false,
+    errorMessage: failed
+      ? (envelope.error?.message ??
+        (envelope.status === null ? "dsh produced no completed result envelope" : `dsh exited with code ${proc.exitCode ?? -1}`))
+      : null,
+    sessionId: resolvedSessionId,
+    sessionParams,
+    sessionDisplayId: resolvedSessionId,
+    provider: "deepseek",
+    biller: "deepseek",
+    model,
+    billingType: "unknown",
+    costUsd: null,
+    usage: usage ? { ...usage } : undefined,
+    usageBasis: usage ? "per_run" : null,
+    resultJson: {
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+      driver: driverProfile,
+      envelopeStatus: envelope.status,
+      envelopeError: envelope.error,
+      envelopeTruncated: envelope.truncated || envelope.truncatedEvents,
+      eventCount: envelope.eventCount,
+      durationSeconds: envelope.durationSeconds,
+      numTurns: envelope.numTurns,
+      usageRaw: envelope.usage,
+      resume: envelope.resume,
+    },
+    summary: !failed && envelope.response?.trim() ? envelope.response.trim() : null,
+    clearSession: false,
+  };
+}
+
+/**
+ * Map the driver envelope's usage onto Paperclip's UsageSummary. Never
+ * fabricates: without positive input/output tokens, usage is null.
+ */
+function mapDriverUsage(
+  usage: { inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null; thinkingTokens: number | null } | null,
+): UsageSummary | null {
+  if (!usage) return null;
+  const inputTokens = usage.inputTokens;
+  const outputTokens = usage.outputTokens;
+  if (
+    typeof inputTokens !== "number" ||
+    !Number.isFinite(inputTokens) ||
+    inputTokens < 0 ||
+    typeof outputTokens !== "number" ||
+    !Number.isFinite(outputTokens) ||
+    outputTokens < 0
+  ) {
+    return null;
+  }
+  const summary: UsageSummary = { inputTokens, outputTokens };
+  if (typeof usage.cacheReadTokens === "number" && Number.isFinite(usage.cacheReadTokens) && usage.cacheReadTokens > 0) {
+    summary.cachedInputTokens = usage.cacheReadTokens;
+  }
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
+// Legacy heartbeat (unchanged behavior, resumeSupported:false)
+// ---------------------------------------------------------------------------
+
+interface LegacyHeartbeatInput {
+  runId: string;
+  agent: AdapterExecutionContext["agent"];
+  config: Record<string, unknown>;
+  command: string;
+  profile: string;
+  cwd: string;
+  dshHome: string;
+  env: Record<string, string>;
+  prompt: string;
+  promptMetrics: Record<string, number>;
+  runtimeSessionId: string | null;
+  timeoutSec: number;
+  graceSec: number;
+  extraArgs: string[];
+  onLog: AdapterExecutionContext["onLog"];
+  onMeta: AdapterExecutionContext["onMeta"];
+  onSpawn: AdapterExecutionContext["onSpawn"];
+  context: AdapterExecutionContext["context"];
+  runtimeEnv: Record<string, string>;
+  autoDriverUnavailable: string | null;
+}
+
+/** Run one heartbeat through the legacy headless profile (fresh session every run). */
+async function runLegacyHeartbeat(input: LegacyHeartbeatInput): Promise<AdapterExecutionResult> {
+  const {
+    runId,
+    agent,
+    config,
+    command,
+    profile,
+    cwd,
+    dshHome,
+    env,
+    prompt,
+    promptMetrics,
+    runtimeSessionId,
+    timeoutSec,
+    graceSec,
+    extraArgs,
+    onLog,
+    onMeta,
+    onSpawn,
+    context,
+    runtimeEnv,
+    autoDriverUnavailable,
+  } = input;
+
   const commandSpecifier = resolveCommandSpecifier(config, profile);
   const args = [...commandSpecifier, ...extraArgs, prompt];
 
   const commandNotes = [
     `Prompt is passed to DSH as one argument after ${commandSpecifier.join(" ")}.`,
     `DSH_HOME resolved to ${dshHome}.`,
-    sessionId
-      ? `Saved session "${sessionId}" is from a previous run; the DSH headless profile starts a fresh session per run.`
-      : "No saved session; this run starts fresh.",
+    sessionIdNote(runtimeSessionId),
+    ...(autoDriverUnavailable ? [`Note: driver mode unavailable, using legacy headless: ${autoDriverUnavailable}`] : []),
   ];
 
   if (onMeta) {
@@ -184,7 +571,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       commandNotes,
       commandArgs: [...commandSpecifier, ...extraArgs, `<prompt ${prompt.length} chars>`],
       env: buildInvocationEnvForLogs(env, {
-        runtimeEnv: buildDshRuntimeEnv(env),
+        runtimeEnv,
         includeRuntimeKeys: ["HOME", "DSH_HOME"],
         resolvedCommand: command,
       }),
@@ -197,11 +584,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const startedAt = new Date().toISOString();
   const proc = await runChildProcess(runId, command, args, {
     cwd,
-    env: buildDshRuntimeEnv(env),
+    env: runtimeEnv,
     timeoutSec,
     graceSec,
     onLog,
-    onSpawn: ctx.onSpawn,
+    onSpawn,
   });
 
   const parsedOutput = parseDshOutput(proc.stdout, proc.stderr, proc.exitCode);
@@ -224,6 +611,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         sessionId: resolvedSessionId,
         cwd,
         dshHome,
+        driver: "legacy-headless",
+        resumeSupported: LEGACY_RESUME_SUPPORTED,
       }
     : null;
 
@@ -247,6 +636,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     summary: parsedOutput.summary || null,
     clearSession: false,
   };
+}
+
+function sessionIdNote(sessionId: string | null): string {
+  return sessionId
+    ? `Saved session "${sessionId}" is from a previous run; the DSH headless profile starts a fresh session per run (resumeSupported=false).`
+    : "No saved session; this run starts fresh.";
 }
 
 /** Merge the run env over the inherited process env with PATH normalization. */

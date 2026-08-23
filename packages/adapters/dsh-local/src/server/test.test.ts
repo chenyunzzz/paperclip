@@ -17,7 +17,17 @@ if (args[0] === "--version") {
   process.exit(0);
 }
 if (args.includes("--help")) {
-  process.stdout.write("Usage: dsh --profile headless [options] [task...]\\n");
+  const profileIndex = args.indexOf("--profile");
+  const profile = profileIndex >= 0 ? args[profileIndex + 1] : null;
+  if (profile === "paperclip") {
+    process.stdout.write(
+      "Usage: dsh --profile paperclip [options] [task...]\\n" +
+      "  --session-id <id>\\n" +
+      "  --jsonl\\n"
+    );
+  } else {
+    process.stdout.write("Usage: dsh --profile headless [options] [task...]\\n");
+  }
   process.exit(0);
 }
 process.stdout.write("OK\\n");
@@ -36,6 +46,88 @@ beforeEach(() => {
 
 afterEach(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+describe("dsh_local testEnvironment — driver capability", () => {
+  it("reports dsh_driver_ok when the paperclip driver profile is detected", async () => {
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "dsh_local",
+      config: { command: fakeBin, profile: "headless", dshHome: path.join(tmpRoot, "home") },
+    });
+    const codes = result.checks.map((check) => check.code);
+    expect(codes).toContain("dsh_driver_ok");
+    expect(codes).not.toContain("dsh_driver_unsupported");
+    expect(result.status).toBe("pass");
+  }, 20_000);
+
+  it("reports a warning when the driver profile is unsupported (auto mode)", async () => {
+    const plainBin = path.join(tmpRoot, "plain-dsh");
+    fs.writeFileSync(
+      plainBin,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "--version") { process.stdout.write("0.1.1-plain\\n"); process.exit(0); }
+if (args.includes("--help")) {
+  const profileIndex = args.indexOf("--profile");
+  const profile = profileIndex >= 0 ? args[profileIndex + 1] : null;
+  if (profile === "paperclip") {
+    process.stderr.write("dsh: profile \\"paperclip\\" does not exist\\n");
+    process.exit(1);
+  }
+  process.stdout.write("Usage: dsh --profile headless [task...]\\n");
+  process.exit(0);
+}
+process.stdout.write("OK\\n");
+process.exit(0);
+`,
+      "utf8",
+    );
+    fs.chmodSync(plainBin, 0o755);
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "dsh_local",
+      config: { command: plainBin, profile: "headless" },
+    });
+    const codes = result.checks.map((check) => check.code);
+    expect(codes).toContain("dsh_driver_unsupported");
+    expect(result.status).toBe("warn");
+  }, 20_000);
+
+  it("fails loudly in driver-required mode when the driver is missing", async () => {
+    const plainBin = path.join(tmpRoot, "plain-dsh2");
+    fs.writeFileSync(
+      plainBin,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "--version") { process.stdout.write("0.1.1-plain\\n"); process.exit(0); }
+if (args.includes("--help")) { process.stdout.write("Usage: dsh --profile headless [task...]\\n"); process.exit(0); }
+process.stdout.write("OK\\n");
+process.exit(0);
+`,
+      "utf8",
+    );
+    fs.chmodSync(plainBin, 0o755);
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "dsh_local",
+      config: { command: plainBin, profile: "headless", driver: "driver" },
+    });
+    const codes = result.checks.map((check) => check.code);
+    expect(codes).toContain("dsh_driver_required_missing");
+    expect(result.status).toBe("fail");
+  }, 20_000);
+
+  it("skips the driver probe entirely in legacy mode", async () => {
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "dsh_local",
+      config: { command: fakeBin, profile: "headless", driver: "legacy" },
+    });
+    const codes = result.checks.map((check) => check.code);
+    expect(codes).not.toContain("dsh_driver_ok");
+    expect(codes).not.toContain("dsh_driver_unsupported");
+  }, 20_000);
 });
 
 describe("dsh_local testEnvironment", () => {
@@ -80,7 +172,7 @@ setTimeout(() => process.exit(0), 120000);
     const result = await testEnvironment({
       companyId: "company-1",
       adapterType: "dsh_local",
-      config: { command: slowLauncher, profile: "headless", helpProbeTimeoutSec: 1 },
+      config: { command: slowLauncher, profile: "headless", helpProbeTimeoutSec: 1, driverProbeTimeoutSec: 1 },
     });
     expect(result.status).toBe("warn");
     const codes = result.checks.map((check) => check.code);

@@ -161,6 +161,8 @@ describe("execute — success", () => {
       sessionId: "session-fake-0001",
       cwd,
       dshHome,
+      driver: "legacy-headless",
+      resumeSupported: false,
     });
   }, 20_000);
 });

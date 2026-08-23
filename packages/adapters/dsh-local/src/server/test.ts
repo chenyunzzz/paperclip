@@ -13,6 +13,7 @@ import {
 import { spawn } from "node:child_process";
 import { resolveDshHome } from "./dsh-home.js";
 import { resolveCommandSpecifier } from "./args.js";
+import { probeDriverCapability, resolveDriverMode, resolveDriverProfile } from "./driver.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -184,6 +185,47 @@ export async function testEnvironment(
       message: `DSH profile boots and prints usage: ${command} ${commandSpecifier.join(" ")} --help`,
       ...(hasUsage ? {} : { hint: "The profile printed no usage line; the run may still work." }),
     });
+  }
+
+  // Driver capability: when driver mode is not explicitly disabled, probe the
+  // Paperclip driver profile so the operator sees whether real session resume
+  // is available. The probe only queries `dsh --profile <driverProfile> --help`.
+  const driverMode = resolveDriverMode(config);
+  if (driverMode !== "legacy") {
+    const driverProfile = resolveDriverProfile(config);
+    const probeTimeoutSec = Math.max(1, asNumber(config.driverProbeTimeoutSec, 15));
+    const driverProbe = await probeDriverCapability({
+      command,
+      profile: driverProfile,
+      cwd,
+      env: runtimeEnv,
+      timeoutSec: probeTimeoutSec,
+    });
+    if (driverProbe.timedOut) {
+      checks.push({
+        code: "dsh_driver_probe_timed_out",
+        level: "warn",
+        message: `DSH driver probe timed out (${command} --profile ${driverProfile} --help)`,
+        hint: "The driver profile may be slow to boot. Runs will fall back to the legacy headless profile in auto mode.",
+      });
+    } else if (!driverProbe.supported) {
+      checks.push({
+        code: driverMode === "driver" ? "dsh_driver_required_missing" : "dsh_driver_unsupported",
+        level: driverMode === "driver" ? "error" : "warn",
+        message:
+          driverMode === "driver"
+            ? `DSH driver profile "${driverProfile}" is required (config.driver="driver") but does not implement the Paperclip contract`
+            : `DSH driver profile "${driverProfile}" is not available; runs fall back to the legacy headless profile (no session resume)`,
+        detail: driverProbe.error ?? undefined,
+        hint: "Install the @deepseek-ai/dsh-paperclip bundle under $DSH_HOME/profiles/paperclip, or set config.driver to \"legacy\" to silence this check.",
+      });
+    } else {
+      checks.push({
+        code: "dsh_driver_ok",
+        level: "info",
+        message: `DSH Paperclip driver detected on profile "${driverProfile}" (session resume + JSONL envelope available)`,
+      });
+    }
   }
 
   return {
